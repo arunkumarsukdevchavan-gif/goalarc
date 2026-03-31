@@ -5,6 +5,8 @@ const https = require('https');
 
 class AIService {
   constructor() {
+    const fixedModel = 'mistralai/Mistral-7B-Instruct-v0.2';
+
     this.allowedSuggestionTypes = new Set([
       'saving_tip',
       'expense_reduction',
@@ -14,21 +16,11 @@ class AIService {
     ]);
     this.openLLM = {
       provider: process.env.OPEN_LLM_PROVIDER || 'huggingface',
-      model: process.env.OPEN_LLM_MODEL || 'mistralai/Mistral-7B-Instruct-v0.2',
+      model: fixedModel,
       apiToken: process.env.HF_API_TOKEN || '',
       timeoutMs: Number(process.env.OPEN_LLM_TIMEOUT_MS) || 35000,
       enabled: (process.env.OPEN_LLM_ENABLED || 'true').toLowerCase() === 'true'
     };
-  }
-
-  normalizeModelName(modelName) {
-    const aliasMap = {
-      'mistralai/Mistral-7B-Instruct': 'mistralai/Mistral-7B-Instruct-v0.2',
-      'meta-llama/Llama-2-7b-chat': 'meta-llama/Llama-2-7b-chat-hf',
-      'google/flan-t5-base': 'google/flan-t5-base'
-    };
-
-    return aliasMap[modelName] || modelName;
   }
 
   normalizeSuggestionType(type) {
@@ -238,7 +230,7 @@ class AIService {
     if (this.openLLM.provider !== 'huggingface') return [];
     if (!this.openLLM.apiToken) return [];
 
-    const model = this.normalizeModelName(this.openLLM.model);
+    const model = this.openLLM.model;
     const prompt = this.buildFinancialPrompt(goal, financialData, goalAnalysis, spendingPatterns, learningProfile);
 
     try {
@@ -440,7 +432,7 @@ class AIService {
         learningProfile,
         modelInfo: {
           provider: this.openLLM.provider,
-          model: this.normalizeModelName(this.openLLM.model),
+          model: this.openLLM.model,
           usedOpenLLM: llmSuggestions.length > 0
         }
       };

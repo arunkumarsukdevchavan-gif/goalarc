@@ -155,17 +155,13 @@ To generate higher-quality financial suggestions with an open-source model, conf
 OPEN_LLM_ENABLED=true
 OPEN_LLM_PROVIDER=huggingface
 HF_API_TOKEN=your_huggingface_token
-
-# Pick one model:
 OPEN_LLM_MODEL=mistralai/Mistral-7B-Instruct-v0.2
-# OPEN_LLM_MODEL=meta-llama/Llama-2-7b-chat-hf
-# OPEN_LLM_MODEL=google/flan-t5-base
 
 OPEN_LLM_TIMEOUT_MS=35000
 ```
 
 Notes:
-- `meta-llama/Llama-2-7b-chat-hf` can require gated access approval on Hugging Face.
+- The backend is configured to use only one model: `mistralai/Mistral-7B-Instruct-v0.2`.
 - If the model call fails or token is missing, GoalArc automatically falls back to rule-based suggestions.
 - API response now includes `modelInfo.usedOpenLLM` so you can verify when model output was used.
 
