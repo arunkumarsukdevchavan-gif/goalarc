@@ -113,10 +113,43 @@ const regenerateSuggestions = asyncHandler(async (req, res) => {
   });
 });
 
+// Save user feedback so AI suggestions can learn over time
+const submitSuggestionFeedback = asyncHandler(async (req, res) => {
+  const { suggestionType, helpful, rating, category, impactEstimate, notes, goalId } = req.body;
+
+  const result = await aiService.recordSuggestionFeedback(req.user._id, {
+    suggestionType,
+    helpful,
+    rating,
+    category,
+    impactEstimate,
+    notes,
+    goalId
+  });
+
+  res.status(201).json({
+    success: true,
+    message: 'Feedback recorded. Suggestions will adapt to your preferences.',
+    data: result
+  });
+});
+
+// Get current learning profile for the authenticated user
+const getLearningProfile = asyncHandler(async (req, res) => {
+  const data = await aiService.getLearningSummary(req.user._id);
+
+  res.status(200).json({
+    success: true,
+    data
+  });
+});
+
 // AI routes
 router.get('/goal/:goalId', getGoalAnalysis);
 router.get('/suggestions/all', getAllSuggestions);
 router.get('/insights', getFinancialInsights);
 router.post('/goal/:goalId/regenerate', regenerateSuggestions);
+router.post('/feedback', validateRequestBody(['suggestionType']), submitSuggestionFeedback);
+router.get('/learning/profile', getLearningProfile);
 
 module.exports = router;

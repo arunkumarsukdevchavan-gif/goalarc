@@ -1,7 +1,394 @@
 const Goal = require('../models/Goal');
 const Transaction = require('../models/Transaction');
+const AISuggestionFeedback = require('../models/AISuggestionFeedback');
+const https = require('https');
 
 class AIService {
+  constructor() {
+    this.allowedSuggestionTypes = new Set([
+      'saving_tip',
+      'expense_reduction',
+      'income_boost',
+      'timeline_adjustment',
+      'category_advice'
+    ]);
+    this.openLLM = {
+      provider: process.env.OPEN_LLM_PROVIDER || 'huggingface',
+      model: process.env.OPEN_LLM_MODEL || 'mistralai/Mistral-7B-Instruct-v0.2',
+      apiToken: process.env.HF_API_TOKEN || '',
+      timeoutMs: Number(process.env.OPEN_LLM_TIMEOUT_MS) || 35000,
+      enabled: (process.env.OPEN_LLM_ENABLED || 'true').toLowerCase() === 'true'
+    };
+  }
+
+  normalizeModelName(modelName) {
+    const aliasMap = {
+      'mistralai/Mistral-7B-Instruct': 'mistralai/Mistral-7B-Instruct-v0.2',
+      'meta-llama/Llama-2-7b-chat': 'meta-llama/Llama-2-7b-chat-hf',
+      'google/flan-t5-base': 'google/flan-t5-base'
+    };
+
+    return aliasMap[modelName] || modelName;
+  }
+
+  normalizeSuggestionType(type) {
+    if (this.allowedSuggestionTypes.has(type)) return type;
+    if (type === 'encouragement') return 'saving_tip';
+    if (type === 'achievement') return 'category_advice';
+    return 'saving_tip';
+  }
+
+  scorePriority(priority) {
+    if (priority === 'high') return 3;
+    if (priority === 'medium') return 2;
+    return 1;
+  }
+
+  clamp(value, min, max) {
+    return Math.min(max, Math.max(min, value));
+  }
+
+  addSuggestion(list, suggestion) {
+    list.push({
+      ...suggestion,
+      type: this.normalizeSuggestionType(suggestion.type),
+      impact: Number.isFinite(suggestion.impact) ? suggestion.impact : 0
+    });
+  }
+
+  postJson(url, payload, headers = {}) {
+    if (typeof fetch === 'function') {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), this.openLLM.timeoutMs);
+
+      return fetch(url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...headers
+        },
+        body: JSON.stringify(payload),
+        signal: controller.signal
+      })
+        .then(async (res) => {
+          clearTimeout(timeout);
+          const text = await res.text();
+          let json;
+          try {
+            json = JSON.parse(text);
+          } catch (parseError) {
+            throw new Error(`Open LLM returned non-JSON response: ${text.slice(0, 200)}`);
+          }
+
+          if (!res.ok) {
+            const message = json?.error || `Open LLM request failed with status ${res.status}`;
+            throw new Error(message);
+          }
+
+          return json;
+        })
+        .catch((error) => {
+          clearTimeout(timeout);
+          throw error;
+        });
+    }
+
+    return new Promise((resolve, reject) => {
+      const requestData = JSON.stringify(payload);
+      const parsedUrl = new URL(url);
+
+      const req = https.request(
+        {
+          hostname: parsedUrl.hostname,
+          path: `${parsedUrl.pathname}${parsedUrl.search}`,
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Content-Length': Buffer.byteLength(requestData),
+            ...headers
+          },
+          timeout: this.openLLM.timeoutMs
+        },
+        (res) => {
+          let raw = '';
+          res.on('data', (chunk) => {
+            raw += chunk;
+          });
+          res.on('end', () => {
+            let json;
+            try {
+              json = JSON.parse(raw);
+            } catch (parseError) {
+              return reject(new Error(`Open LLM returned non-JSON response: ${raw.slice(0, 200)}`));
+            }
+
+            if (res.statusCode < 200 || res.statusCode >= 300) {
+              return reject(new Error(json?.error || `Open LLM request failed with status ${res.statusCode}`));
+            }
+
+            return resolve(json);
+          });
+        }
+      );
+
+      req.on('error', reject);
+      req.on('timeout', () => {
+        req.destroy(new Error('Open LLM request timed out'));
+      });
+      req.write(requestData);
+      req.end();
+    });
+  }
+
+  buildFinancialPrompt(goal, financialData, goalAnalysis, spendingPatterns, learningProfile) {
+    const topSpending = spendingPatterns.slice(0, 4).map((row) => ({
+      category: row.category,
+      amount: Math.round(row.amount),
+      percentage: Math.round(row.percentage)
+    }));
+
+    const preferredTypes = Object.entries(learningProfile.typeWeights || {})
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 3)
+      .map(([type]) => type);
+
+    const context = {
+      goal: {
+        name: goal.name,
+        category: goal.category,
+        targetAmount: goal.targetAmount,
+        savedAmount: goal.savedAmount,
+        remainingAmount: goal.remainingAmount,
+        daysRemaining: goalAnalysis.daysRemaining,
+        status: goalAnalysis.status
+      },
+      finance: {
+        monthlyIncome: Math.round(financialData.monthlyIncome),
+        monthlyExpenses: Math.round(financialData.monthlyExpenses),
+        monthlySavings: Math.round(financialData.monthlySavings),
+        savingsRate: Math.round(financialData.savingsRate),
+        transactionCount: financialData.transactionCount
+      },
+      behavior: {
+        topSpending,
+        preferredSuggestionTypes: preferredTypes
+      }
+    };
+
+    return [
+      'You are a practical personal finance advisor.',
+      'Create exactly 5 personalized suggestions.',
+      'Tone must be natural, clear, and actionable, like a good coach.',
+      'Focus on this user context only:',
+      JSON.stringify(context, null, 2),
+      'Rules:',
+      '1) Each suggestion must be specific and include concrete monthly or weekly action.',
+      '2) Do not use placeholders. Do not output markdown.',
+      '3) Keep each suggestion under 45 words.',
+      '4) Return strict JSON array only, no explanation text.',
+      '5) Every item schema: {"suggestion":"string","type":"saving_tip|expense_reduction|income_boost|timeline_adjustment|category_advice","priority":"high|medium|low","impact":number}',
+      '6) Do not include emojis.'
+    ].join('\n');
+  }
+
+  extractJSONArray(text) {
+    if (!text || typeof text !== 'string') return null;
+
+    try {
+      const parsed = JSON.parse(text);
+      return Array.isArray(parsed) ? parsed : null;
+    } catch (error) {
+      // Try to parse JSON array inside mixed text.
+    }
+
+    const start = text.indexOf('[');
+    const end = text.lastIndexOf(']');
+    if (start === -1 || end === -1 || end <= start) return null;
+
+    const candidate = text.slice(start, end + 1);
+    try {
+      const parsed = JSON.parse(candidate);
+      return Array.isArray(parsed) ? parsed : null;
+    } catch (error) {
+      return null;
+    }
+  }
+
+  normalizeLLMSuggestions(rawSuggestions) {
+    if (!Array.isArray(rawSuggestions)) return [];
+
+    return rawSuggestions
+      .map((item) => {
+        const suggestion = typeof item?.suggestion === 'string' ? item.suggestion.trim() : '';
+        if (!suggestion) return null;
+
+        return {
+          suggestion,
+          type: this.normalizeSuggestionType(item.type),
+          priority: ['high', 'medium', 'low'].includes(item.priority) ? item.priority : 'medium',
+          impact: Number.isFinite(Number(item.impact)) ? Number(item.impact) : 0
+        };
+      })
+      .filter(Boolean)
+      .slice(0, 5);
+  }
+
+  async generateSuggestionsUsingOpenLLM(goal, financialData, goalAnalysis, spendingPatterns, learningProfile) {
+    if (!this.openLLM.enabled) return [];
+    if (this.openLLM.provider !== 'huggingface') return [];
+    if (!this.openLLM.apiToken) return [];
+
+    const model = this.normalizeModelName(this.openLLM.model);
+    const prompt = this.buildFinancialPrompt(goal, financialData, goalAnalysis, spendingPatterns, learningProfile);
+
+    try {
+      const response = await this.postJson(
+        `https://api-inference.huggingface.co/models/${model}`,
+        {
+          inputs: prompt,
+          parameters: {
+            max_new_tokens: 550,
+            temperature: 0.35,
+            top_p: 0.9,
+            return_full_text: false
+          },
+          options: {
+            wait_for_model: true,
+            use_cache: false
+          }
+        },
+        {
+          Authorization: `Bearer ${this.openLLM.apiToken}`
+        }
+      );
+
+      if (response?.error) {
+        throw new Error(response.error);
+      }
+
+      let outputText = '';
+      if (Array.isArray(response) && response.length > 0) {
+        const first = response[0];
+        outputText = first.generated_text || first.summary_text || first.translation_text || '';
+      } else if (typeof response.generated_text === 'string') {
+        outputText = response.generated_text;
+      }
+
+      const parsed = this.extractJSONArray(outputText);
+      return this.normalizeLLMSuggestions(parsed);
+    } catch (error) {
+      console.warn('Open LLM suggestion generation failed, using fallback:', error.message);
+      return [];
+    }
+  }
+
+  rankSuggestionsWithLearning(suggestions, learningProfile, goal) {
+    const goalCategory = (goal?.category || 'general').toLowerCase();
+    const seen = new Set();
+
+    return suggestions
+      .filter((item) => {
+        const message = (item?.suggestion || '').trim();
+        if (!message || seen.has(message)) return false;
+        seen.add(message);
+        return true;
+      })
+      .map((item) => {
+        const typeWeight = learningProfile.typeWeights[item.type] || 1;
+        const categoryWeight = learningProfile.categoryWeights[goalCategory] || 1;
+        const score =
+          this.scorePriority(item.priority) * 1.3 +
+          this.clamp((item.impact || 0) / 500, 0, 2) +
+          (typeWeight - 1) * 2 +
+          (categoryWeight - 1);
+
+        return { ...item, score: Math.round(score * 100) / 100 };
+      })
+      .sort((a, b) => b.score - a.score);
+  }
+
+  async getUserLearningProfile(userId) {
+    const lookbackDate = new Date();
+    lookbackDate.setDate(lookbackDate.getDate() - 120);
+
+    const [typeAgg, categoryAgg] = await Promise.all([
+      AISuggestionFeedback.aggregate([
+        { $match: { user: userId, createdAt: { $gte: lookbackDate } } },
+        {
+          $group: {
+            _id: '$suggestionType',
+            total: { $sum: 1 },
+            helpfulCount: {
+              $sum: { $cond: ['$helpful', 1, 0] }
+            },
+            avgRating: { $avg: '$rating' }
+          }
+        }
+      ]),
+      AISuggestionFeedback.aggregate([
+        { $match: { user: userId, createdAt: { $gte: lookbackDate } } },
+        {
+          $group: {
+            _id: '$category',
+            total: { $sum: 1 },
+            helpfulCount: {
+              $sum: { $cond: ['$helpful', 1, 0] }
+            }
+          }
+        }
+      ])
+    ]);
+
+    const typeWeights = {};
+    const categoryWeights = {};
+
+    for (const row of typeAgg) {
+      const helpfulRate = row.total > 0 ? row.helpfulCount / row.total : 0.5;
+      const ratingBoost = ((row.avgRating || 3) - 3) / 2;
+      const confidence = Math.min(1, row.total / 8);
+      const rawWeight = 1 + ((helpfulRate - 0.5) * 0.8 + ratingBoost * 0.4) * confidence;
+      typeWeights[row._id] = this.clamp(rawWeight, 0.6, 1.8);
+    }
+
+    for (const row of categoryAgg) {
+      const helpfulRate = row.total > 0 ? row.helpfulCount / row.total : 0.5;
+      const confidence = Math.min(1, row.total / 6);
+      const rawWeight = 1 + (helpfulRate - 0.5) * 0.6 * confidence;
+      categoryWeights[row._id || 'general'] = this.clamp(rawWeight, 0.7, 1.5);
+    }
+
+    return {
+      sampleSize: typeAgg.reduce((sum, row) => sum + row.total, 0),
+      typeWeights,
+      categoryWeights
+    };
+  }
+
+  async recordSuggestionFeedback(userId, payload) {
+    const suggestionType = this.normalizeSuggestionType(payload.suggestionType);
+    const rating = Number(payload.rating);
+    const parsedRating = Number.isFinite(rating) ? this.clamp(Math.round(rating), 1, 5) : 3;
+    const helpful = typeof payload.helpful === 'boolean' ? payload.helpful : parsedRating >= 4;
+
+    const feedback = await AISuggestionFeedback.create({
+      user: userId,
+      goal: payload.goalId || null,
+      suggestionType,
+      category: (payload.category || 'general').toLowerCase(),
+      helpful,
+      rating: parsedRating,
+      impactEstimate: Number(payload.impactEstimate) || 0,
+      notes: payload.notes || ''
+    });
+
+    const learningProfile = await this.getUserLearningProfile(userId);
+
+    return {
+      feedback,
+      learningProfile
+    };
+  }
+
   // Main AI analysis function for a specific goal
   async analyzeGoalAndGenerateSuggestions(userId, goalId) {
     try {
@@ -14,9 +401,28 @@ class AIService {
       const financialData = await this.getUserFinancialData(userId);
       const goalAnalysis = this.analyzeGoalProgress(goal);
       const spendingPatterns = await this.analyzeSpendingPatterns(userId);
-      
-      // Generate suggestions based on analysis
-      const suggestions = this.generateSmartSuggestions(goal, financialData, goalAnalysis, spendingPatterns);
+      const learningProfile = await this.getUserLearningProfile(userId);
+
+      // Generate suggestions using open LLM first, then fallback to rule-based suggestions.
+      const llmSuggestions = await this.generateSuggestionsUsingOpenLLM(
+        goal,
+        financialData,
+        goalAnalysis,
+        spendingPatterns,
+        learningProfile
+      );
+      const fallbackSuggestions = this.generateSmartSuggestions(
+        goal,
+        financialData,
+        goalAnalysis,
+        spendingPatterns,
+        learningProfile
+      );
+      const suggestions = this.rankSuggestionsWithLearning(
+        [...llmSuggestions, ...fallbackSuggestions],
+        learningProfile,
+        goal
+      ).slice(0, 5);
       
       // Save suggestions to goal
       goal.aiSuggestions = suggestions.map(suggestion => ({
@@ -30,7 +436,13 @@ class AIService {
       return {
         goalAnalysis,
         suggestions,
-        financialSnapshot: financialData
+        financialSnapshot: financialData,
+        learningProfile,
+        modelInfo: {
+          provider: this.openLLM.provider,
+          model: this.normalizeModelName(this.openLLM.model),
+          usedOpenLLM: llmSuggestions.length > 0
+        }
       };
     } catch (error) {
       console.error('AI Analysis Error:', error);
@@ -145,13 +557,13 @@ class AIService {
   }
   
   // Generate smart AI suggestions based on analysis
-  generateSmartSuggestions(goal, financialData, goalAnalysis, spendingPatterns) {
+  generateSmartSuggestions(goal, financialData, goalAnalysis, spendingPatterns, learningProfile = { typeWeights: {}, categoryWeights: {} }) {
     const suggestions = [];
     
     // Goal status based suggestions
     switch (goalAnalysis.status) {
       case 'completed':
-        suggestions.push({
+        this.addSuggestion(suggestions, {
           suggestion: `🎉 Congratulations! You've achieved your ${goal.name} goal. Consider setting a new financial target to maintain your saving momentum.`,
           type: 'achievement',
           priority: 'high',
@@ -160,7 +572,7 @@ class AIService {
         break;
         
       case 'ahead':
-        suggestions.push({
+        this.addSuggestion(suggestions, {
           suggestion: `🚀 Excellent progress! You're ahead of schedule for your ${goal.name} goal. You might complete this ${Math.ceil(goalAnalysis.progressDifference / 10)} month(s) early.`,
           type: 'encouragement',
           priority: 'medium',
@@ -169,7 +581,7 @@ class AIService {
         break;
         
       case 'on_track':
-        suggestions.push({
+        this.addSuggestion(suggestions, {
           suggestion: `✅ You're on track to achieve your ${goal.name} goal on time! Keep up the consistent savings of $${goalAnalysis.currentSavingsRate.toFixed(0)} per month.`,
           type: 'encouragement',
           priority: 'medium',
@@ -179,7 +591,7 @@ class AIService {
         
       case 'behind':
         const additionalNeeded = goalAnalysis.requiredMonthlySavings - goalAnalysis.currentSavingsRate;
-        suggestions.push({
+        this.addSuggestion(suggestions, {
           suggestion: `⚠️ You need to increase savings by $${additionalNeeded.toFixed(0)} per month to achieve your ${goal.name} goal on time.`,
           type: 'saving_tip',
           priority: 'high',
@@ -188,7 +600,7 @@ class AIService {
         break;
         
       case 'overdue':
-        suggestions.push({
+        this.addSuggestion(suggestions, {
           suggestion: `📅 Your ${goal.name} goal is overdue. Consider extending the deadline or increasing savings to $${goalAnalysis.requiredMonthlySavings.toFixed(0)} per month.`,
           type: 'timeline_adjustment',
           priority: 'high',
@@ -202,7 +614,7 @@ class AIService {
       const topExpenseCategory = spendingPatterns[0];
       
       if (topExpenseCategory.percentage > 30) {
-        suggestions.push({
+        this.addSuggestion(suggestions, {
           suggestion: `💰 Your ${topExpenseCategory.category} expenses account for ${topExpenseCategory.percentage.toFixed(0)}% of your spending. Reducing this by 20% could save $${(topExpenseCategory.amount * 0.2).toFixed(0)} monthly.`,
           type: 'expense_reduction',
           priority: 'medium',
@@ -213,20 +625,20 @@ class AIService {
       // Suggest specific category optimizations
       const categoryAdvice = this.getCategorySpecificAdvice(topExpenseCategory.category, topExpenseCategory.amount);
       if (categoryAdvice) {
-        suggestions.push(categoryAdvice);
+        this.addSuggestion(suggestions, categoryAdvice);
       }
     }
     
     // Savings rate suggestions
     if (financialData.savingsRate < 10) {
-      suggestions.push({
+      this.addSuggestion(suggestions, {
         suggestion: `📊 Your current savings rate is ${financialData.savingsRate.toFixed(0)}%. Consider aiming for at least 20% to build financial security faster.`,
         type: 'saving_tip',
         priority: 'medium',
         impact: financialData.monthlyIncome * 0.1
       });
     } else if (financialData.savingsRate > 30) {
-      suggestions.push({
+      this.addSuggestion(suggestions, {
         suggestion: `🌟 Outstanding! You're saving ${financialData.savingsRate.toFixed(0)}% of your income. You could achieve financial goals faster than expected.`,
         type: 'encouragement',
         priority: 'low',
@@ -237,12 +649,12 @@ class AIService {
     // Goal-specific suggestions based on category
     const goalCategoryAdvice = this.getGoalCategoryAdvice(goal);
     if (goalCategoryAdvice) {
-      suggestions.push(goalCategoryAdvice);
+      this.addSuggestion(suggestions, goalCategoryAdvice);
     }
     
     // Timeline-based suggestions
     if (goalAnalysis.daysRemaining < 30 && goalAnalysis.progressPercentage < 80) {
-      suggestions.push({
+      this.addSuggestion(suggestions, {
         suggestion: `⏰ With less than 30 days remaining, consider a final push to reach your ${goal.name} goal. You need $${goalAnalysis.requiredMonthlySavings.toFixed(0)} more.`,
         type: 'timeline_adjustment',
         priority: 'high',
@@ -250,7 +662,7 @@ class AIService {
       });
     }
     
-    return suggestions.slice(0, 5); // Limit to top 5 suggestions
+    return this.rankSuggestionsWithLearning(suggestions, learningProfile, goal).slice(0, 5); // Limit to top 5 suggestions
   }
   
   // Get category-specific spending advice
@@ -337,6 +749,21 @@ class AIService {
     }
     
     return suggestions;
+  }
+
+  async getLearningSummary(userId) {
+    const [learningProfile, recentFeedback] = await Promise.all([
+      this.getUserLearningProfile(userId),
+      AISuggestionFeedback.find({ user: userId })
+        .sort({ createdAt: -1 })
+        .limit(20)
+        .select('suggestionType category helpful rating createdAt')
+    ]);
+
+    return {
+      learningProfile,
+      recentFeedback
+    };
   }
 }
 

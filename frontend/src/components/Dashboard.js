@@ -868,70 +868,62 @@ const Dashboard = () => {
   };
 
   const getAISuggestion = (goal) => {
-    const progress = (goal.current / goal.target) * 100;
-    const remaining = goal.target - goal.current;
+    const progress = goal.target > 0 ? (goal.current / goal.target) * 100 : 0;
+    const remaining = Math.max(goal.target - goal.current, 0);
     const months = parseTimePeriod(goal.timeLeft);
     const analysis = getSpendingAnalysis();
-    
-    if (goal.completed) return '🎉 Goal completed! Consider setting a new financial target.';
-    if (months === 0) return '🎯 Set a time period to get personalized savings advice.';
-    
-    const monthlyNeeded = Math.round(remaining / months);
-    const weeklyNeeded = Math.round(remaining / (months * 4));
-    const dailyNeeded = Math.round(remaining / (months * 30));
 
-    // Check if there's increased spending to reduce
-    if (analysis.increasedSpending.length > 0) {
-      const topIncrease = analysis.increasedSpending[0];
-      const potentialSavings = topIncrease.increase;
-      
-      if (potentialSavings >= monthlyNeeded * 0.3) {
-        return `💡 You spent ₹${topIncrease.increase.toLocaleString()} more on ${topIncrease.category} this month (${topIncrease.percentIncrease}% increase). Reducing this to last month's level could help you reach "${goal.name}" ${Math.ceil(potentialSavings / monthlyNeeded)} months faster!`;
+    if (goal.completed) {
+      return `You have already completed ${goal.name}. Great execution. If you want to keep the momentum, create your next goal now and auto-transfer the same monthly amount you used here.`;
+    }
+
+    if (months <= 0 || remaining <= 0) {
+      return `Set a realistic timeline for ${goal.name}, then I can give you a personalized monthly and weekly savings plan.`;
+    }
+
+    const monthlyNeeded = Math.max(1, Math.round(remaining / months));
+    const weeklyNeeded = Math.max(1, Math.round(monthlyNeeded / 4.33));
+    const dailyNeeded = Math.max(1, Math.round(monthlyNeeded / 30));
+    const topIncrease = analysis.increasedSpending[0];
+    const topCategory = analysis.topCategories[0];
+    const income = analysis.currentMonthIncome;
+    const savingsRate = analysis.savingsRate;
+
+    if (income > 0 && monthlyNeeded > income * 0.45) {
+      const realisticMonths = Math.max(1, Math.ceil(remaining / (income * 0.25)));
+      const realisticMonthly = Math.round(remaining / realisticMonths);
+      return `Right now, ${goal.name} is a stretch at ₹${monthlyNeeded.toLocaleString()}/month (about ${Math.round((monthlyNeeded / income) * 100)}% of your monthly income). A more sustainable plan is to extend this to ${realisticMonths} months and target about ₹${realisticMonthly.toLocaleString()}/month. That keeps progress steady without causing budget stress.`;
+    }
+
+    if (topIncrease && topIncrease.increase >= monthlyNeeded * 0.25) {
+      const speedUpMonths = Math.max(1, Math.floor(topIncrease.increase / monthlyNeeded));
+      return `You have a clear opportunity this month: spending in ${topIncrease.category} is up by ₹${topIncrease.increase.toLocaleString()} (${topIncrease.percentIncrease}%). If you bring that category back near last month, you can redirect most of it to ${goal.name} and potentially finish about ${speedUpMonths} month(s) earlier.`;
+    }
+
+    if (topCategory && topCategory[1] > 0) {
+      const categoryName = topCategory[0];
+      const categoryAmount = topCategory[1];
+      const tenPercentCut = Math.round(categoryAmount * 0.1);
+      if (tenPercentCut >= monthlyNeeded * 0.2) {
+        return `For ${goal.name}, your best first move is optimizing ${categoryName}. You currently spend about ₹${categoryAmount.toLocaleString()}/month there. Even a 10% trim saves around ₹${tenPercentCut.toLocaleString()}/month, which covers a meaningful share of your ₹${monthlyNeeded.toLocaleString()} monthly target.`;
       }
     }
 
-    // Check savings rate
-    if (analysis.savingsRate < 20 && analysis.currentMonthIncome > 0) {
-      return `⚠️ Your savings rate is ${analysis.savingsRate}%. Try the 50/30/20 rule - save ₹${Math.round(analysis.currentMonthIncome * 0.2).toLocaleString()}/month to reach your goal of ₹₹{goal.target.toLocaleString()} in ${months} months.`;
+    if (income > 0 && savingsRate < 20) {
+      const targetSavings = Math.round(income * 0.2);
+      const gap = Math.max(targetSavings - Math.max(income - analysis.totalCurrentExpense, 0), 0);
+      return `Your current savings rate is ${savingsRate}%, so the goal is achievable but needs tighter execution. Try this: lock ₹${monthlyNeeded.toLocaleString()} as a fixed transfer at the start of each month, then recover another ₹${Math.round(gap / 4).toLocaleString()} per week from flexible categories. This will move you closer to a 20% savings pattern while funding ${goal.name}.`;
     }
 
-    // Top spending category advice
-    if (analysis.topCategories.length > 0) {
-      const topCategory = analysis.topCategories[0];
-      const topAmount = topCategory[1];
-      const cutPercent = 20;
-      const potentialMonthlySavings = Math.round(topAmount * (cutPercent / 100));
-      const totalSavings = potentialMonthlySavings * months;
-      
-      if (progress < 30 && potentialMonthlySavings > 0) {
-        return `📊 Your top expense is ${topCategory[0]} at ₹${topAmount.toLocaleString()}/month. Cut ${cutPercent}% to save ₹${potentialMonthlySavings.toLocaleString()}/month × ${months} months = ₹${totalSavings.toLocaleString()} towards "${goal.name}"!`;
-      }
+    if (progress >= 80) {
+      return `You are in the final stretch for ${goal.name}: ${Math.round(progress)}% complete. Keep it simple from here, set aside ₹${weeklyNeeded.toLocaleString()} each week (about ₹${dailyNeeded.toLocaleString()} per day), and avoid new non-essential spending until you close the remaining ₹${remaining.toLocaleString()}.`;
     }
 
-    // Check if goal is achievable with current income
-    if (analysis.currentMonthIncome > 0 && monthlyNeeded > analysis.currentMonthIncome * 0.5) {
-      const achievableMonths = Math.ceil(remaining / (analysis.currentMonthIncome * 0.3));
-      return `🤔 Saving ₹${monthlyNeeded.toLocaleString()}/month is ${Math.round((monthlyNeeded / analysis.currentMonthIncome) * 100)}% of your income. Consider extending to ${achievableMonths} months for a more comfortable ₹${Math.round(remaining / achievableMonths).toLocaleString()}/month target.`;
+    if (progress >= 40) {
+      return `You already built good momentum on ${goal.name} with ₹${goal.current.toLocaleString()} saved. Maintain a steady ₹${monthlyNeeded.toLocaleString()}/month contribution and review your spending once a week to protect that target. Consistency is more important than big one-time cuts.`;
     }
 
-    // Daily challenge suggestion
-    if (dailyNeeded <= 500) {
-      return `☕ Skip one small expense daily! Just ₹${dailyNeeded.toLocaleString()}/day = ₹${monthlyNeeded.toLocaleString()}/month. You'll reach ₹₹{goal.target.toLocaleString()} in ${months} months. Small habits, big wins!`;
-    }
-
-    // Progress-based suggestions
-    if (progress > 80) {
-      const weeksLeft = Math.ceil((months * 4) * (1 - progress / 100));
-      return `🔥 Almost there! Just ₹${weeklyNeeded.toLocaleString()} weekly for ${weeksLeft} more weeks. You're ${Math.round(progress)}% done with "${goal.name}"!`;
-    }
-    
-    if (progress > 50) {
-      return `💪 Great momentum! Save ₹${monthlyNeeded.toLocaleString()}/month to finish in ${months} months. You've already saved ₹₹{goal.current.toLocaleString()} - keep going!`;
-    }
-
-    // Default with motivation
-    const weeklyTarget = Math.round(monthlyNeeded / 4);
-    return `🎯 Break it down: ₹${weeklyTarget.toLocaleString()}/week or ₹${monthlyNeeded.toLocaleString()}/month for ${months} months to reach ₹₹{goal.target.toLocaleString()}. Start today!`;
+    return `Here is the simplest plan for ${goal.name}: save ₹${monthlyNeeded.toLocaleString()} per month (₹${weeklyNeeded.toLocaleString()} per week, or ₹${dailyNeeded.toLocaleString()} per day). Start by moving this amount automatically right after income is credited, then treat the rest as your spending budget.`;
   };
 
   const formatDate = (dateStr) => {
